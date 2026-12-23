@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Дорожка: проверка связи</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --card: #ffffff; --text: #1f1f1f; --muted: #6b6b6b;
+    --accent: #2f6f4f; --accent-text: #ffffff; --danger: #b3261e; --border: #dddad3;
+    --log-bg: #f0eee9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151515; --card: #1f1f1f; --text: #ececec; --muted: #a0a0a0;
+      --accent: #5fae86; --accent-text: #0d0d0d; --danger: #f2756b; --border: #333;
+      --log-bg: #181818;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px; background: var(--bg); color: var(--text);
+    font: 17px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 4px 0 12px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px; margin-bottom: 14px;
+  }
+  .muted { color: var(--muted); font-size: 15px; }
+  button {
+    display: block; width: 100%; min-height: 52px; margin: 8px 0; border: 0;
+    border-radius: 10px; font-size: 18px; font-weight: 600; cursor: pointer;
+    background: var(--accent); color: var(--accent-text);
+  }
+  button.stop { background: var(--danger); color: #fff; }
+  button:disabled { opacity: .4; cursor: default; }
+  .row { display: flex; gap: 10px; align-items: center; }
+  .row input {
+    width: 110px; min-height: 52px; font-size: 20px; text-align: center;
+    border: 1px solid var(--border); border-radius: 10px; background: var(--bg); color: var(--text);
+  }
+  .row button { flex: 1; }
+  .big { font-size: 40px; font-weight: 700; margin: 4px 0; }
+  #status { font-weight: 600; }
+  #log {
+    background: var(--log-bg); border-radius: 8px; padding: 10px; font: 13px/1.4 ui-monospace, monospace;
+    white-space: pre-wrap; max-height: 300px; overflow-y: auto; margin: 0;
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Дорожка: проверка связи</h1>
+
+  <div class="card">
+    <div class="muted">Перед проверкой: закрой EQiSports, надень ключ безопасности, держи пульт под рукой.</div>
+    <button id="btnConnect">1. Подключиться к дорожке</button>
+    <button id="btnStart" disabled>Запустить ремень с телефона</button>
+    <div>Статус: <span id="status">не подключено</span></div>
+  </div>
+
+  <div class="card">
+    <div class="muted">Скорость, которую сообщает дорожка</div>
+    <div class="big"><span id="speed">—</span> км/ч</div>
+    <div class="muted" id="range"></div>
+  </div>
+
+  <div class="card">
+    <div class="muted">Запусти ремень (кнопкой выше или с пульта), встань на дорожку, потом смени скорость.</div>
+    <div class="row">
+      <input id="target" type="text" inputmode="decimal" value="3.0">
+      <button id="btnSpeed" disabled>2. Поставить скорость</button>
+    </div>
+    <div class="muted">Для проверки разрешено от 1 до 6 км/ч.</div>
+    <button id="btnStop" class="stop" disabled>Стоп</button>
+  </div>
+
+  <div class="card">
+    <div class="muted">Журнал (если что-то не так, пришли скриншот этого блока)</div>
+    <pre id="log"></pre>
+  </div>
+</main>
+
+<script>
+// Страница понимает два протокола:
+//  1) EQi — собственный протокол дорожек, с которыми работает приложение EQiSports
+//     (сервис ffeeddcc-…-1100, команды пишутся в …1101, ответы приходят из …1102);
+//  2) FTMS — стандартный Bluetooth-протокол тренажёров (на случай другой дорожки).
+
+const EQI_SERVICE = 'ffeeddcc-bbaa-9988-7766-554433221100';
+const EQI_WRITE   = 'ffeeddcc-bbaa-9988-7766-554433221101';
+const EQI_NOTIFY  = 'ffeeddcc-bbaa-9988-7766-554433221102';
+
+const FTMS = 0x1826;
+const FTMS_CONTROL_POINT = 0x2ad9;
+const FTMS_TREADMILL_DATA = 0x2acd;
+const FTMS_SPEED_RANGE = 0x2ad4;
+
+const $ = id => document.getElementById(id);
+let proto = null;          // 'eqi' или 'ftms'
+let writeChar = null;
+let minSpeed = 1, maxSpeed = 6;
+let lastStatus = null, lastSpeed = null;
+let writeChain = Promise.resolve();
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString('ru-RU');
+  $('log').textContent += `[${t}] ${msg}\n`;
+  $('log').scrollTop = $('log').scrollHeight;
+}
+const setStatus = s => { $('status').textContent = s; };
+function enableControls(on) {
+  for (const id of ['btnSpeed', 'btnStart', 'btnStop']) $(id).disabled = !on;
+}
+const toHex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(' ');
+
+// Записи идут строго по очереди, с паузой между ними (так делает и EQiSports)
+function write(bytes) {
+  writeChain = writeChain.then(async () => {
+    try {
+      await writeChar.writeValueWithResponse(new Uint8Array(bytes));
+    } catch (e) {
+      try { await writeChar.writeValueWithoutResponse(new Uint8Array(bytes)); }
+      catch (e2) { log('Ошибка отправки: ' + e2.message); return; }
+    }
+    await new Promise(r => setTimeout(r, 200));
+  });
+  return writeChain;
+}
+
+/* ---------- Протокол EQi ---------- */
+
+// Команда = байты + контрольный байт (XOR всех байтов)
+function eqiFrame(bytes) {
+  let x = 0;
+  for (const b of bytes) x ^= b;
+  return [...bytes, x];
+}
+const EQI_STATUS = { 1: 'идёт', 4: 'пауза' };
+
+function onEqiNotify(ev) {
+  const v = new Uint8Array(ev.target.value.buffer);
+  if (v[0] !== 0x1a) { log('Дорожка прислала: ' + toHex(v)); return; }
+
+  if (v[1] === 0x01 && v.length >= 10) {          // состояние: скорость, режим
+    const imperial = (v[9] & 0x80) !== 0;
+    const unit = imperial ? 'миль/ч' : 'км/ч';
+    const speed = v[7] / 10;
+    $('speed').textContent = speed.toFixed(1);
+    if (lastStatus === null) {
+      maxSpeed = v[3] / 10; minSpeed = v[4] / 10;
+      $('range').textContent = `Дорожка допускает ${minSpeed}–${maxSpeed} ${unit}`;
+      log(`Диапазон скоростей: ${minSpeed}–${maxSpeed} ${unit}.`);
+      log('Первое сообщение о состоянии: ' + toHex(v));
+    }
+    const st = v[9] & 0x3f;
+    if (st !== lastStatus) {
+      log(`Режим дорожки: ${EQI_STATUS[st] || 'код ' + st}`);
+      lastStatus = st;
+    }
+    if (speed !== lastSpeed) {
+      if (lastSpeed !== null) log(`Скорость дорожки: ${speed.toFixed(1)} ${unit}`);
+      lastSpeed = speed;
+    }
+  } else if (v[1] === 0x05) {
+    log('Получены сведения об устройстве: ' + toHex(v));
+  }
+  // 1a 02 … — время, дистанция, шаги; для проверки не нужны
+}
+
+async function setupEqi(server) {
+  const svc = await server.getPrimaryService(EQI_SERVICE);
+  log('Найден сервис EQi — протокол приложения EQiSports.');
+  const notify = await svc.getCharacteristic(EQI_NOTIFY);
+  writeChar = await svc.getCharacteristic(EQI_WRITE);
+  notify.addEventListener('characteristicvaluechanged', onEqiNotify);
+  await notify.startNotifications();
+  log('Получаю данные от дорожки.');
+  proto = 'eqi';
+  await write(eqiFrame([0xa1, 0x05, 0x00]));       // запрос сведений об устройстве
+}
+
+/* ---------- Протокол FTMS (запасной) ---------- */
+
+let pending = null;
+const FTMS_RESULTS = { 1: 'выполнено', 2: 'не поддерживается', 3: 'неверный параметр',
+                       4: 'не удалось', 5: 'нет разрешения' };
+function ftmsCommand(bytes) {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => { pending = null; log('Дорожка не ответила.'); resolve(false); }, 5000);
+    pending = ok => { clearTimeout(timer); pending = null; resolve(ok); };
+    write(bytes);
+  });
+}
+async function setupFtms(server) {
+  const svc = await server.getPrimaryService(FTMS);
+  log('Найден стандартный сервис FTMS.');
+  try {
+    const r = await (await svc.getCharacteristic(FTMS_SPEED_RANGE)).readValue();
+    minSpeed = r.getUint16(0, true) / 100; maxSpeed = r.getUint16(2, true) / 100;
+    $('range').textContent = `Дорожка допускает ${minSpeed}–${maxSpeed} км/ч`;
+  } catch (e) {}
+  try {
+    const td = await svc.getCharacteristic(FTMS_TREADMILL_DATA);
+    td.addEventListener('characteristicvaluechanged', ev => {
+      const d = ev.target.value;
+      if ((d.getUint16(0, true) & 1) === 0 && d.byteLength >= 4)
+        $('speed').textContent = (d.getUint16(2, true) / 100).toFixed(1);
+    });
+    await td.startNotifications();
+  } catch (e) {}
+  writeChar = await svc.getCharacteristic(FTMS_CONTROL_POINT);
+  writeChar.addEventListener('characteristicvaluechanged', ev => {
+    const d = ev.target.value;
+    if (d.getUint8(0) === 0x80) {
+      log('Ответ дорожки: ' + (FTMS_RESULTS[d.getUint8(2)] || d.getUint8(2)));
+      if (pending) pending(d.getUint8(2) === 1);
+    }
+  });
+  await writeChar.startNotifications();
+  proto = 'ftms';
+  await ftmsCommand([0x00]);
+}
+
+/* ---------- Кнопки ---------- */
+
+$('btnConnect').onclick = async () => {
+  if (!navigator.bluetooth) {
+    log('Этот браузер не поддерживает Bluetooth. Открой страницу в Chrome на Android.');
+    return;
+  }
+  try {
+    setStatus('выбор устройства…');
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'CITYSPORTS' }, { services: [EQI_SERVICE] }, { services: [FTMS] }],
+      optionalServices: [EQI_SERVICE, FTMS]
+    });
+    log(`Выбрано устройство: ${device.name || '(без имени)'}`);
+    device.addEventListener('gattserverdisconnected', () => {
+      setStatus('связь потеряна'); enableControls(false); log('Связь с дорожкой потеряна.');
+    });
+    setStatus('подключение…');
+    const server = await device.gatt.connect();
+    log('Bluetooth-соединение установлено.');
+    lastStatus = null; lastSpeed = null;
+
+    try {
+      await setupEqi(server);
+    } catch (e) {
+      log('Сервиса EQi нет, пробую FTMS…');
+      try { await setupFtms(server); }
+      catch (e2) {
+        setStatus('протокол не найден');
+        log('Ни EQi, ни FTMS не найдены. Пришли скриншот журнала.');
+        return;
+      }
+    }
+    setStatus('подключено');
+    enableControls(true);
+  } catch (e) {
+    setStatus('не подключено');
+    log('Ошибка: ' + e.message);
+  }
+};
+
+$('btnSpeed').onclick = async () => {
+  const s = parseFloat(String($('target').value).replace(',', '.'));
+  const lo = Math.max(1, minSpeed), hi = Math.min(6, maxSpeed);
+  if (!isFinite(s) || s < lo || s > hi) { log(`Введи скорость от ${lo} до ${hi}.`); return; }
+  log(`Отправляю скорость ${s.toFixed(1)}…`);
+  if (proto === 'eqi') {
+    await write(eqiFrame([0xa1, 0x01, 0x02, 0x01, Math.round(s * 10)]));
+  } else {
+    const v = Math.round(s * 100);
+    await ftmsCommand([0x02, v & 0xff, v >> 8]);
+  }
+};
+
+// При нажатии на поле скорости выделяется всё значение, чтобы сразу вписать новое
+$('target').addEventListener('focus', e => setTimeout(() => e.target.select(), 0));
+
+$('btnStart').onclick = async () => {
+  log('Отправляю «старт»…');
+  if (proto === 'eqi') await write(eqiFrame([0xa1, 0x03, 0x01, 0x01]));
+  else await ftmsCommand([0x07]);
+};
+
+$('btnStop').onclick = async () => {
+  log('Отправляю «стоп»…');
+  if (proto === 'eqi') await write(eqiFrame([0xa1, 0x03, 0x01, 0x05]));
+  else await ftmsCommand([0x08, 0x01]);
+};
+</script>
+</body>
+</html>
