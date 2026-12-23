@@ -57,6 +57,7 @@
   <div class="card">
     <div class="muted">Перед проверкой: закрой EQiSports, надень ключ безопасности, держи пульт под рукой.</div>
     <button id="btnConnect">1. Подключиться к дорожке</button>
+    <button id="btnStart" disabled>Запустить ремень с телефона</button>
     <div>Статус: <span id="status">не подключено</span></div>
   </div>
 
@@ -67,13 +68,12 @@
   </div>
 
   <div class="card">
-    <div class="muted">Запусти ремень с пульта на малой скорости, встань на дорожку, потом нажми кнопку ниже.</div>
+    <div class="muted">Запусти ремень (кнопкой выше или с пульта), встань на дорожку, потом смени скорость.</div>
     <div class="row">
-      <input id="target" type="number" inputmode="decimal" step="0.1" min="1" max="6" value="3.0">
+      <input id="target" type="text" inputmode="decimal" value="3.0">
       <button id="btnSpeed" disabled>2. Поставить скорость</button>
     </div>
     <div class="muted">Для проверки разрешено от 1 до 6 км/ч.</div>
-    <button id="btnStart" disabled>Запустить ремень с телефона (по желанию)</button>
     <button id="btnStop" class="stop" disabled>Стоп</button>
   </div>
 
@@ -277,6 +277,9 @@ $('btnSpeed').onclick = async () => {
     await ftmsCommand([0x02, v & 0xff, v >> 8]);
   }
 };
+
+// При нажатии на поле скорости выделяется всё значение, чтобы сразу вписать новое
+$('target').addEventListener('focus', e => setTimeout(() => e.target.select(), 0));
 
 $('btnStart').onclick = async () => {
   log('Отправляю «старт»…');
