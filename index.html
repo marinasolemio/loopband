@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Дорожка: проверка связи</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --card: #ffffff; --text: #1f1f1f; --muted: #6b6b6b;
+    --accent: #2f6f4f; --accent-text: #ffffff; --danger: #b3261e; --border: #dddad3;
+    --log-bg: #f0eee9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151515; --card: #1f1f1f; --text: #ececec; --muted: #a0a0a0;
+      --accent: #5fae86; --accent-text: #0d0d0d; --danger: #f2756b; --border: #333;
+      --log-bg: #181818;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px; background: var(--bg); color: var(--text);
+    font: 17px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 4px 0 12px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px; margin-bottom: 14px;
+  }
+  .muted { color: var(--muted); font-size: 15px; }
+  button {
+    display: block; width: 100%; min-height: 52px; margin: 8px 0; border: 0;
+    border-radius: 10px; font-size: 18px; font-weight: 600; cursor: pointer;
+    background: var(--accent); color: var(--accent-text);
+  }
+  button.stop { background: var(--danger); color: #fff; }
+  button:disabled { opacity: .4; cursor: default; }
+  .row { display: flex; gap: 10px; align-items: center; }
+  .row input {
+    width: 110px; min-height: 52px; font-size: 20px; text-align: center;
+    border: 1px solid var(--border); border-radius: 10px; background: var(--bg); color: var(--text);
+  }
+  .row button { flex: 1; }
+  .big { font-size: 40px; font-weight: 700; margin: 4px 0; }
+  #status { font-weight: 600; }
+  #log {
+    background: var(--log-bg); border-radius: 8px; padding: 10px; font: 13px/1.4 ui-monospace, monospace;
+    white-space: pre-wrap; max-height: 300px; overflow-y: auto; margin: 0;
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Дорожка: проверка связи</h1>
+
+  <div class="card">
+    <div class="muted">Перед проверкой: закрой EQiSports, надень ключ безопасности, держи пульт под рукой.</div>
+    <button id="btnConnect">1. Подключиться к дорожке</button>
+    <div>Статус: <span id="status">не подключено</span></div>
+  </div>
+
+  <div class="card">
+    <div class="muted">Скорость, которую сообщает дорожка</div>
+    <div class="big"><span id="speed">—</span> км/ч</div>
+    <div class="muted" id="range"></div>
+  </div>
+
+  <div class="card">
+    <div class="muted">Запусти ремень с пульта на малой скорости, встань на дорожку, потом нажми кнопку ниже.</div>
+    <div class="row">
+      <input id="target" type="number" inputmode="decimal" step="0.1" min="1" max="6" value="3.0">
+      <button id="btnSpeed" disabled>2. Поставить скорость</button>
+    </div>
+    <div class="muted">Для проверки разрешено от 1 до 6 км/ч.</div>
+    <button id="btnStart" disabled>Запустить ремень с телефона (по желанию)</button>
+    <button id="btnStop" class="stop" disabled>Стоп</button>
+  </div>
+
+  <div class="card">
+    <div class="muted">Журнал (если что-то не так, пришли скриншот этого блока)</div>
+    <pre id="log"></pre>
+  </div>
+</main>
+
+<script>
+// FTMS (Fitness Machine Service) — стандартный Bluetooth-протокол тренажёров
+const FTMS = 0x1826;
+const CONTROL_POINT = 0x2ad9;   // команды
+const TREADMILL_DATA = 0x2acd;  // данные о скорости
+const SPEED_RANGE = 0x2ad4;     // допустимые скорости
+const MACHINE_STATUS = 0x2ada;  // сообщения о состоянии
+// Сервисы, которые попробуем перечислить для диагностики
+const EXTRA_SERVICES = [0x180a, 0x180f, 0xfff0, 0xffe0, 0xfee7];
+
+const $ = id => document.getElementById(id);
+let device, cp, pending = null;
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString('ru-RU');
+  $('log').textContent += `[${t}] ${msg}\n`;
+  $('log').scrollTop = $('log').scrollHeight;
+}
+function setStatus(s) { $('status').textContent = s; }
+function enableControls(on) {
+  for (const id of ['btnSpeed', 'btnStart', 'btnStop']) $(id).disabled = !on;
+}
+const hex = n => '0x' + n.toString(16).padStart(4, '0');
+
+const RESULTS = { 1: 'выполнено', 2: 'команда не поддерживается', 3: 'неверный параметр',
+                  4: 'не удалось выполнить', 5: 'нет разрешения на управление' };
+const OPS = { 0: 'Запрос управления', 2: 'Установка скорости', 7: 'Старт', 8: 'Стоп/пауза' };
+
+// Отправить команду и дождаться ответа дорожки
+function command(bytes) {
+  return new Promise(async (resolve) => {
+    const op = bytes[0];
+    const timer = setTimeout(() => {
+      pending = null;
+      log(`${OPS[op] || op}: дорожка не ответила за 5 с`);
+      resolve(false);
+    }, 5000);
+    pending = { op, done: (ok) => { clearTimeout(timer); pending = null; resolve(ok); } };
+    try {
+      await cp.writeValueWithResponse(new Uint8Array(bytes));
+    } catch (e) {
+      clearTimeout(timer); pending = null;
+      log(`${OPS[op] || op}: ошибка отправки: ${e.message}`);
+      resolve(false);
+    }
+  });
+}
+
+function onControlResponse(ev) {
+  const v = ev.target.value;
+  if (v.getUint8(0) !== 0x80) return;
+  const op = v.getUint8(1), res = v.getUint8(2);
+  log(`Ответ на «${OPS[op] || op}»: ${RESULTS[res] || res}`);
+  if (pending && pending.op === op) pending.done(res === 1);
+}
+
+function onTreadmillData(ev) {
+  const v = ev.target.value;
+  const flags = v.getUint16(0, true);
+  // Бит 0 = 0 означает, что в пакете есть текущая скорость (в сотых км/ч)
+  if ((flags & 1) === 0 && v.byteLength >= 4) {
+    $('speed').textContent = (v.getUint16(2, true) / 100).toFixed(1);
+  }
+}
+
+function onStatus(ev) {
+  const v = ev.target.value;
+  const codes = { 1: 'сброс', 2: 'остановлена/пауза', 4: 'запущена', 5: 'скорость изменена',
+                  0xff: 'управление перехвачено другим устройством' };
+  const c = v.getUint8(0);
+  let extra = '';
+  if (c === 5 && v.byteLength >= 3) extra = ` → ${(v.getUint16(1, true) / 100).toFixed(1)} км/ч`;
+  log(`Дорожка сообщает: ${codes[c] || 'код ' + c}${extra}`);
+}
+
+$('btnConnect').onclick = async () => {
+  if (!navigator.bluetooth) {
+    log('Этот браузер не поддерживает Bluetooth. Открой страницу в Chrome на Android.');
+    return;
+  }
+  try {
+    setStatus('выбор устройства…');
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'CITYSPORTS' }, { services: [FTMS] }],
+      optionalServices: [FTMS, ...EXTRA_SERVICES]
+    });
+    log(`Выбрано устройство: ${device.name || '(без имени)'}`);
+    device.addEventListener('gattserverdisconnected', () => {
+      setStatus('связь потеряна'); enableControls(false); log('Связь с дорожкой потеряна.');
+    });
+    setStatus('подключение…');
+    const server = await device.gatt.connect();
+    log('Bluetooth-соединение установлено.');
+
+    try {
+      const list = await server.getPrimaryServices();
+      log('Найденные сервисы: ' + list.map(s => s.uuid.slice(4, 8)).join(', '));
+    } catch (e) { log('Список сервисов получить не удалось: ' + e.message); }
+
+    let ftms;
+    try {
+      ftms = await server.getPrimaryService(FTMS);
+    } catch (e) {
+      setStatus('FTMS не найден');
+      log('У дорожки НЕТ стандартного сервиса FTMS. Управлять ею этим способом не получится.');
+      return;
+    }
+    log('Сервис FTMS найден.');
+
+    try {
+      const r = await (await ftms.getCharacteristic(SPEED_RANGE)).readValue();
+      const min = r.getUint16(0, true) / 100, max = r.getUint16(2, true) / 100, step = r.getUint16(4, true) / 100;
+      $('range').textContent = `Дорожка допускает ${min}–${max} км/ч, шаг ${step}`;
+      log(`Диапазон скоростей: ${min}–${max} км/ч, шаг ${step}.`);
+    } catch (e) { log('Диапазон скоростей не сообщается.'); }
+
+    try {
+      const td = await ftms.getCharacteristic(TREADMILL_DATA);
+      td.addEventListener('characteristicvaluechanged', onTreadmillData);
+      await td.startNotifications();
+      log('Получаю данные о скорости.');
+    } catch (e) { log('Данные о скорости недоступны: ' + e.message); }
+
+    try {
+      const st = await ftms.getCharacteristic(MACHINE_STATUS);
+      st.addEventListener('characteristicvaluechanged', onStatus);
+      await st.startNotifications();
+    } catch (e) { /* не обязательно */ }
+
+    cp = await ftms.getCharacteristic(CONTROL_POINT);
+    cp.addEventListener('characteristicvaluechanged', onControlResponse);
+    await cp.startNotifications();
+
+    const ok = await command([0x00]);
+    if (ok) {
+      setStatus('подключено, управление получено');
+      enableControls(true);
+    } else {
+      setStatus('подключено, но управление не дано');
+      log('Дорожка не дала управление. Пришли скриншот журнала.');
+      enableControls(true); // всё равно даём попробовать
+    }
+  } catch (e) {
+    setStatus('не подключено');
+    log('Ошибка: ' + e.message);
+  }
+};
+
+$('btnSpeed').onclick = async () => {
+  let s = parseFloat(String($('target').value).replace(',', '.'));
+  if (!isFinite(s) || s < 1 || s > 6) { log('Введи скорость от 1 до 6 км/ч.'); return; }
+  const v = Math.round(s * 100);
+  log(`Отправляю скорость ${s.toFixed(1)} км/ч…`);
+  await command([0x02, v & 0xff, v >> 8]);
+};
+
+$('btnStart').onclick = async () => {
+  log('Отправляю «старт»…');
+  await command([0x07]);
+};
+
+$('btnStop').onclick = async () => {
+  log('Отправляю «стоп»…');
+  await command([0x08, 0x01]);
+};
+</script>
+</body>
+</html>
